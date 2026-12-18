@@ -66,6 +66,23 @@ describe('AmqpConnection', () => {
             expect(logger.info).toHaveBeenCalledWith('Connection is ready')
             expect(logger.warn).toHaveBeenCalledWith('Reconnect is disabled in config')
         })
+
+        it('should reconnect when the connection closes without closeConnection being called and reconnect is enabled', async () => {
+            // Arrange
+            const connection = new MockAmqpChannelModel()
+            const amqpConnection = new AmqpConnection(connectOptions, logger, reconnectOptions, socketOptions)
+
+            vi.mocked(amqp.connect).mockResolvedValue(connection)
+            const reconnectSpy = vi.spyOn(amqpConnection, 'reconnect').mockResolvedValue()
+
+            await amqpConnection.connect()
+
+            // Act
+            connection.emit('close')
+
+            // Assert
+            expect(reconnectSpy).toHaveBeenCalledOnce()
+        })
     })
 
     describe('method: `createChannel`', () => {
@@ -148,6 +165,23 @@ describe('AmqpConnection', () => {
 
             expect(amqpConnection.getStatus()).toEqual(ConnectionStatus.Closing)
             expect(logger.info).toHaveBeenCalledWith('Connection was closed')
+        })
+
+        it('does not reconnect when the connection closes because closeConnection was called', async () => {
+            // Arrange
+            const connection = new MockAmqpChannelModel()
+            const amqpConnection = new AmqpConnection(connectOptions, logger, reconnectOptions, socketOptions)
+
+            vi.mocked(amqp.connect).mockResolvedValue(connection)
+            await amqpConnection.connect()
+
+            // Act
+            await amqpConnection.closeConnection()
+            connection.emit('close')
+
+            // Assert
+            expect(amqp.connect).toHaveBeenCalledOnce()
+            expect(amqpConnection.getStatus()).toBe(ConnectionStatus.Closed)
         })
 
         it('should skip to close connection in case it was not connected previously', async () => {

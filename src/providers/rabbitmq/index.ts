@@ -130,6 +130,10 @@ export class RabbitMQProvider extends EventEmitter {
         await this.listener?.cancelQueue(queueName)
     }
 
+    async waitForInFlightMessages(timeoutMs: number): Promise<number> {
+        return (await this.listener?.waitUntilIdle(timeoutMs)) ?? 0
+    }
+
     async publish(
         message: QueueMessageData,
         exchangeName: string,
@@ -176,6 +180,14 @@ export class RabbitMQProvider extends EventEmitter {
             ...(this.listener ? { listener: this.listener.getStatus() } : {}),
             publisher: this.publisher?.getStatus() ?? ConnectionStatus.Down,
         }
+    }
+
+    async close(): Promise<void> {
+        const connected = Object.values(this.connectionList).flatMap(({ connection }) =>
+            connection?.getStatus() === ConnectionStatus.Connected ? [connection] : [],
+        )
+
+        await Promise.all(connected.map(async (connection) => await connection.closeConnection()))
     }
 
     async makeAMQPConnection(client: ConnectionClientType): Promise<AmqpConnection> {
@@ -251,6 +263,8 @@ export class RabbitMQProvider extends EventEmitter {
         }
 
         const connection = await this.makeAMQPConnection(client)
+
+        this.connectionList[client].connection = connection
 
         this.connectionList[client].lock = new Promise<AmqpConnection>((resolve: (c: AmqpConnection) => void) =>
             connection.connect().then(() => resolve(connection)),

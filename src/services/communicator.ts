@@ -1,6 +1,7 @@
 import Logger from '@diia-inhouse/diia-logger'
 import { InternalServerError } from '@diia-inhouse/errors'
 
+import constants from '../constants.js'
 import {
     BindOptions,
     ExchangeName,
@@ -37,11 +38,14 @@ export default abstract class Communicator {
         queuesOptions: [],
     }
 
+    private listeners: MessageBrokerServiceEventsListener[] = []
+
     protected constructor(
         protected readonly logger: Logger,
         protected readonly queueProvider: RabbitMQProvider,
         protected readonly hostName: string,
         protected readonly systemServiceName: string,
+        protected readonly useApplicationHooks = false,
     ) {
         const { queuesOptions = [] } = this.queueProvider.getMessageBrokerServiceConfig()
         for (const { name: queueName, bindTo } of queuesOptions) {
@@ -55,12 +59,26 @@ export default abstract class Communicator {
         await this.init()
     }
 
+    async onApplicationReady(): Promise<void> {
+        if (this.useApplicationHooks) {
+            await this.startConsuming()
+        }
+    }
+
+    async onBeforeApplicationShutdown(): Promise<void> {
+        if (this.useApplicationHooks) {
+            await this.stopConsuming()
+        }
+    }
+
     async onDestroy(): Promise<void> {
-        const { queuesOptions } = this.serviceConfig
+        if (this.useApplicationHooks) {
+            await this.queueProvider.close()
 
-        const queueNames = queuesOptions.map(({ name }) => name)
+            return
+        }
 
-        await this.unsubscribeFromQueues(queueNames)
+        await this.stopConsuming()
     }
 
     async subscribeToQueues(listeners: MessageBrokerServiceEventsListener[]): Promise<void> {
@@ -88,8 +106,18 @@ export default abstract class Communicator {
     }
 
     async unsubscribeFromQueues(queueNames: string[]): Promise<void> {
-        for (const queueName of queueNames) {
-            await this.unsubscribe(queueName)
+        const results = await Promise.allSettled(queueNames.map(async (queueName) => await this.unsubscribe(queueName)))
+        const failures: unknown[] = []
+
+        results.forEach((result, index) => {
+            if (result.status === 'rejected') {
+                this.logger.error(`Failed to unsubscribe from queue [${queueNames[index]}]`, { err: result.reason })
+                failures.push(result.reason)
+            }
+        })
+
+        if (failures.length > 0) {
+            throw new AggregateError(failures, `Failed to unsubscribe from ${failures.length} queue(s)`)
         }
     }
 
@@ -171,15 +199,25 @@ export default abstract class Communicator {
     }
 
     protected async init(): Promise<MessageBrokerServiceConfig> {
+        const serviceConfig = await this.prepare()
+
+        if (!this.useApplicationHooks) {
+            await this.startConsuming()
+        }
+
+        return serviceConfig
+    }
+
+    protected async prepare(): Promise<MessageBrokerServiceConfig> {
         this.buildEventNameToExchangeNameMap()
 
         const { rabbit: { consumerEnabled } = {} } = this.queueProvider.getConfig()
 
         const producerExchangesOptions = this.getProducerExchangesOptions()
 
-        const listeners = consumerEnabled === false ? [] : [...this.getMulticastListeners(), ...this.getUnicastListeners()]
+        this.listeners = consumerEnabled === false ? [] : [...this.getMulticastListeners(), ...this.getUnicastListeners()]
 
-        const serviceConfig = this.getServiceConfig(listeners, producerExchangesOptions)
+        const serviceConfig = this.getServiceConfig(this.listeners, producerExchangesOptions)
 
         this.serviceConfig = serviceConfig
 
@@ -189,9 +227,32 @@ export default abstract class Communicator {
 
         await this.queueProvider.init(serviceConfig)
 
-        await this.subscribeToQueues(listeners)
-
         return serviceConfig
+    }
+
+    protected async startConsuming(): Promise<void> {
+        await this.subscribeToQueues(this.listeners)
+    }
+
+    protected async stopConsuming(): Promise<void> {
+        const { queuesOptions } = this.serviceConfig
+
+        let unsubscribeError: unknown
+        try {
+            await this.unsubscribeFromQueues(queuesOptions.map(({ name }) => name))
+        } catch (err) {
+            unsubscribeError = err
+        }
+
+        const { drainTimeout = constants.DEFAULT_DRAIN_TIMEOUT } = this.queueProvider.getConfig().rabbit.listenerOptions
+        const inFlight = await this.queueProvider.waitForInFlightMessages(drainTimeout)
+        if (inFlight > 0) {
+            this.logger.warn('Messages are still in flight after the drain timeout', { inFlight, drainTimeout })
+        }
+
+        if (unsubscribeError) {
+            throw unsubscribeError
+        }
     }
 
     private buildExchangesMap(exchangesOptions: ExchangeOptions[]): void {

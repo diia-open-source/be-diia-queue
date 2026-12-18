@@ -43,8 +43,9 @@ export class ExternalEventBus extends Communicator implements ExternalEventBusQu
         externalEventListenerList: EventBusListener[],
         eventMessageHandler: EventMessageHandler,
         hostName: string,
+        useApplicationHooks = false,
     ) {
-        super(logger, queueProvider, hostName, systemServiceName)
+        super(logger, queueProvider, hostName, systemServiceName, useApplicationHooks)
 
         const {
             rabbit: { custom },

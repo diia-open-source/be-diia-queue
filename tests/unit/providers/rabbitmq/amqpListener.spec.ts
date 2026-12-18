@@ -1,9 +1,9 @@
 import { EventEmitter } from 'node:events'
 import { setTimeout } from 'node:timers/promises'
 
-import { Channel, Options } from 'amqplib'
+import { Channel, ConsumeMessage, Options } from 'amqplib'
 import { Replies } from 'amqplib/properties'
-import { describe, expect } from 'vitest'
+import { describe, expect, onTestFinished } from 'vitest'
 import { mock } from 'vitest-mock-extended'
 
 import { AmqpConnection } from '@src/providers/rabbitmq/amqpConnection'
@@ -80,6 +80,13 @@ class Connection extends EventEmitter {
     }
 }
 
+const makeMessage = (): ConsumeMessage => ({ ...validMessage, content: Buffer.from(JSON.stringify({ event: 'test-event' })) })
+
+interface ListenerHarness {
+    amqpListener: AmqpListener
+    deliver: (message: ConsumeMessage) => Promise<unknown>
+}
+
 describe('AmqpListener', () => {
     const metricsService = makeMockRabbitMQMetricsService()
 
@@ -94,6 +101,27 @@ describe('AmqpListener', () => {
         },
     }
     const defaultQueuesOptions: QueueOptions[] = [defaultQueueOptions]
+
+    const makeListener = (): ListenerHarness => {
+        const callbacks: ((message: ConsumeMessage | null) => void | Promise<void>)[] = []
+        const channel = mock<Channel>()
+
+        channel.consume.mockImplementation(async (_queue, onMessage) => {
+            callbacks.push(onMessage)
+
+            return { consumerTag: defaultConsumerTag }
+        })
+
+        const amqpConnection = mock<AmqpConnection>()
+
+        amqpConnection.getStatus.mockReturnValue(ConnectionStatus.Connected)
+        amqpConnection.createChannel.mockResolvedValue(channel)
+
+        const amqpListener = new AmqpListener(amqpConnection, logger, metricsService, defaultQueuesOptions, systemServiceName)
+        const deliver = async (message: ConsumeMessage): Promise<unknown> => await callbacks.at(-1)?.(message)
+
+        return { amqpListener, deliver }
+    }
 
     describe(`method ${AmqpListener.prototype.init.name}`, () => {
         it('should successfully initialize', async () => {
@@ -168,6 +196,99 @@ describe('AmqpListener', () => {
             connectionMock.createChannel.mockResolvedValue(new MockChannel())
 
             expect(amqpListener.getStatus()).toEqual(ConnectionStatus.Connected)
+        })
+    })
+
+    describe('method: `waitUntilIdle`', () => {
+        it('counts a message until its handler finishes', async () => {
+            // Arrange
+            const { amqpListener, deliver } = makeListener()
+            const release = Promise.withResolvers<void>()
+
+            await amqpListener.listenQueue(defaultQueueName, async () => await release.promise)
+            const delivery = deliver(makeMessage())
+
+            // Act
+            const whileRunning = await amqpListener.waitUntilIdle(50)
+
+            release.resolve()
+            await delivery
+            const afterFinish = await amqpListener.waitUntilIdle(50)
+
+            // Assert
+            expect(whileRunning).toBe(1)
+            expect(afterFinish).toBe(0)
+        })
+
+        it('keeps counting a handler that acked but is still running', async () => {
+            // Arrange
+            const { amqpListener, deliver } = makeListener()
+            const release = Promise.withResolvers<void>()
+
+            await amqpListener.listenQueue(defaultQueueName, async (response) => {
+                response.done()
+                await release.promise
+            })
+            const delivery = deliver(makeMessage())
+
+            onTestFinished(async () => {
+                release.resolve()
+                await delivery
+            })
+
+            // Act
+            const result = await amqpListener.waitUntilIdle(50)
+
+            // Assert
+            expect(result).toBe(1)
+        })
+
+        it('returns the number still in flight when the timeout passes', async () => {
+            // Arrange
+            const { amqpListener, deliver } = makeListener()
+            const release = Promise.withResolvers<void>()
+
+            await amqpListener.listenQueue(defaultQueueName, async () => await release.promise)
+            const deliveries = [deliver(makeMessage()), deliver(makeMessage())]
+
+            onTestFinished(async () => {
+                release.resolve()
+                await Promise.all(deliveries)
+            })
+
+            // Act
+            const result = await amqpListener.waitUntilIdle(50)
+
+            // Assert
+            expect(result).toBe(2)
+        })
+
+        it('does not count a message whose callback throws', async () => {
+            // Arrange
+            const { amqpListener, deliver } = makeListener()
+            const error = new Error('callback failed')
+
+            await amqpListener.listenQueue(defaultQueueName, async () => {
+                throw error
+            })
+
+            // Act
+            const delivery = deliver(makeMessage())
+
+            // Assert
+            await expect(delivery).rejects.toThrow(error)
+            await expect(amqpListener.waitUntilIdle(50)).resolves.toBe(0)
+        })
+
+        it('resolves 0 immediately when nothing was delivered', async () => {
+            // Arrange
+            const { amqpListener } = makeListener()
+
+            // Act
+            const result = await amqpListener.waitUntilIdle(50)
+
+            // Assert
+            expect(result).toBe(0)
         })
     })
 

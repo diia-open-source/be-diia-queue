@@ -41,6 +41,7 @@ export enum ConnectionClientType {
 export type ConnectionList = {
     [k in ConnectionClientType]: {
         lock?: Promise<AmqpConnection>
+        connection?: AmqpConnection
     }
 }
 

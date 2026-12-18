@@ -34,18 +34,23 @@ export class Task extends Communicator implements TaskQueue, OnInit {
         private readonly eventMessageHandler: EventMessageHandler,
         logger: Logger,
         hostName: string,
+        useApplicationHooks = false,
     ) {
-        super(logger, queueProvider, hostName, systemServiceName)
+        super(logger, queueProvider, hostName, systemServiceName, useApplicationHooks)
     }
 
     async onInit(): Promise<void> {
-        const { queuesOptions, exchangesOptions } = await this.init()
+        const { queuesOptions, exchangesOptions } = await this.prepare()
 
         const queuesOptionsMap = _.keyBy<QueueOptions>(queuesOptions, 'name')
         const exchangesOptionsMap = _.keyBy<ExchangeOptions>(exchangesOptions, 'name')
 
         for (const task of this.taskList) {
             this.taskNameExchangesOptionsMap.set(task.name, this.defineTaskExchangesOptions(task, queuesOptionsMap, exchangesOptionsMap))
+        }
+
+        if (!this.useApplicationHooks) {
+            await this.startConsuming()
         }
     }
 

@@ -51,7 +51,13 @@ export class AmqpConnection extends EventEmitter {
             this.emit('ready')
 
             this.connection?.on('close', async () => {
+                const closedByRequest = this.connectionStatus === ConnectionStatus.Closing
+
                 this.connectionStatus = ConnectionStatus.Closed
+                if (closedByRequest) {
+                    return
+                }
+
                 if (this.reconnectEnabled) {
                     await this.reconnect()
                     this.logger.warn('Successful reconnect')

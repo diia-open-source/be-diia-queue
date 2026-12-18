@@ -380,4 +380,45 @@ describe('Task', () => {
             })
         })
     })
+
+    it.each([false, true])('a task published as soon as consumers start is found (useApplicationHooks %s)', async (useApplicationHooks) => {
+        // Arrange
+        queueProvider.getConfig.mockReturnValue(emptyExportConfig)
+        queueProvider.getMessageBrokerServiceConfig.mockReturnValue(emptyMessageBrokerServiceConfig)
+        queueProvider.init.mockResolvedValue()
+        queueProvider.publish.mockResolvedValue()
+
+        const taskListener = new TestTaskListener()
+        const task = new Task(
+            defaultServiceName,
+            defaultSystemServiceName,
+            queueProvider,
+            [taskListener],
+            eventMessageHandler,
+            logger,
+            defaultHostname,
+            useApplicationHooks,
+        )
+
+        let publishResult: Promise<unknown> = Promise.resolve()
+
+        queueProvider.subscribe.mockImplementation(async () => {
+            publishResult = task.publish(taskListener.name, {})
+
+            return true
+        })
+
+        // Act
+        await task.onInit()
+        await task.onApplicationReady()
+
+        // Assert
+        const outcome = await publishResult.then(
+            () => 'published',
+            (err: Error) => err.message,
+        )
+
+        expect(queueProvider.subscribe).toHaveBeenCalledOnce()
+        expect(outcome).not.toMatch(/Not found task/)
+    })
 })

@@ -42,6 +42,10 @@ export class AmqpListener {
 
     private queueConsumerTagsMap: Map<QueueName, string[]> = new Map()
 
+    private readonly inFlightMessages = new Set<Message>()
+
+    private readonly idlePollIntervalMs = 100
+
     // in case when we receive a null message, we don't know how-to ack it, and emulate this message.
     // nothing changes cause previously this case had not been handled
     private readonly nullMessage: Message = { fields: { deliveryTag: 'unknown' } } as unknown as Message
@@ -92,6 +96,16 @@ export class AmqpListener {
             this.logger.error(`Error while start listen queue [${queueName}]`, { err })
             throw err
         }
+    }
+
+    async waitUntilIdle(timeoutMs: number): Promise<number> {
+        const deadline = Date.now() + timeoutMs
+
+        while (this.inFlightMessages.size > 0 && Date.now() < deadline) {
+            await setTimeout(Math.min(this.idlePollIntervalMs, Math.max(deadline - Date.now(), 0)))
+        }
+
+        return this.inFlightMessages.size
     }
 
     getStatus(): ConnectionStatus {
@@ -212,6 +226,7 @@ export class AmqpListener {
 
             const response = this.prepareResponse(message, messageData, channel)
 
+            this.inFlightMessages.add(message)
             try {
                 return await callback(response)
             } catch (callbackErr) {
@@ -220,6 +235,8 @@ export class AmqpListener {
                 this.rabbitMQMetrics.collectResponseTotalMetric(startTime, eventName, source, this.systemServiceName, errorType)
 
                 throw callbackErr
+            } finally {
+                this.inFlightMessages.delete(message)
             }
         }
     }

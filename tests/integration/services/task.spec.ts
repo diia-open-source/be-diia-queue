@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { setTimeout } from 'node:timers/promises'
 
-import { afterAll, expect } from 'vitest'
+import { afterAll, expect, onTestFinished } from 'vitest'
 
 import { DiiaLogger } from '@diia-inhouse/diia-logger'
 import { ApiError, ErrorType } from '@diia-inhouse/errors'
@@ -276,5 +278,99 @@ describe('Delayed task', () => {
                 expect.any(BigInt),
             ),
         )
+    })
+
+    it('with useApplicationHooks, does not consume before onApplicationReady', async () => {
+        // Arrange
+        const taskName = `HookedTask${randomUUID()}`
+        const queue = new Queue(systemServiceName, metricsService, defaultConfig, asyncLocalStorage, logger)
+        const testListener = new TestTaskListener(taskName)
+        const spiedHandler = vi.spyOn(testListener, 'handler').mockImplementation(async () => {
+            eventEmitter.emit(receivingEvent)
+        })
+
+        const task = new Task(
+            serviceName,
+            systemServiceName,
+            queue.makeInternalRabbitMQProvider('task'),
+            [testListener],
+            eventMessageHandler,
+            logger,
+            hostname,
+            true,
+        )
+
+        await task.onInit()
+        onTestFinished(async () => {
+            await task.onBeforeApplicationShutdown()
+            await task.onDestroy()
+        })
+
+        // Act
+        await task.publish(taskName, { text: '+++' })
+        await setTimeout(500)
+
+        // Assert
+        expect(spiedHandler).not.toHaveBeenCalled()
+
+        // Act
+        const receivingPromise = new Promise<void>((resolve) => eventEmitter.once(receivingEvent, resolve))
+
+        await task.onApplicationReady()
+        await receivingPromise
+
+        // Assert
+        expect(spiedHandler).toHaveBeenCalledOnce()
+    })
+
+    it('with useApplicationHooks, onBeforeApplicationShutdown waits for an in-flight handler', async () => {
+        // Arrange
+        const taskName = `DrainingTask${randomUUID()}`
+        const queue = new Queue(systemServiceName, metricsService, defaultConfig, asyncLocalStorage, logger)
+        const testListener = new TestTaskListener(taskName)
+        const release = Promise.withResolvers<void>()
+        const entered = Promise.withResolvers<void>()
+
+        vi.spyOn(testListener, 'handler').mockImplementation(async () => {
+            entered.resolve()
+            await release.promise
+        })
+
+        const task = new Task(
+            serviceName,
+            systemServiceName,
+            queue.makeInternalRabbitMQProvider('task'),
+            [testListener],
+            eventMessageHandler,
+            logger,
+            hostname,
+            true,
+        )
+
+        await task.onInit()
+        onTestFinished(async () => {
+            release.resolve()
+            await task.onDestroy()
+        })
+        await task.onApplicationReady()
+        await task.publish(taskName, { text: '+++' })
+        await entered.promise
+
+        // Act
+        let stopped = false
+        const stopping = task.onBeforeApplicationShutdown().then(() => {
+            stopped = true
+
+            return stopped
+        })
+
+        await setTimeout(200)
+
+        // Assert
+        expect(stopped).toBe(false)
+
+        release.resolve()
+        await expect(stopping).resolves.toBe(true)
+        expect(stopped).toBe(true)
     })
 })

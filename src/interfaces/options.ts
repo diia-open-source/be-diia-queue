@@ -28,6 +28,8 @@ export interface ListenerOptions {
     queueOptions?: Options.AssertQueue
     prefetchCount?: number
     recreateChannelOptions?: RecreateChannelOptions
+    /** Time in milliseconds to wait for in-flight messages after consumers are cancelled on shutdown. Default 10000. */
+    drainTimeout?: number
 }
 
 export interface PublishMessageOptions {

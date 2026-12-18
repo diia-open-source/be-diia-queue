@@ -29,8 +29,9 @@ export class EventBus extends Communicator implements EventBusQueue, OnInit {
         hostName: string,
         systemServiceName: string,
         private readonly queueName: QueueName | undefined = undefined,
+        useApplicationHooks = false,
     ) {
-        super(logger, queueProvider, hostName, systemServiceName)
+        super(logger, queueProvider, hostName, systemServiceName, useApplicationHooks)
 
         this.eventCommunicator = new EventCommunicator(logger, queueProvider, eventMessageHandler, eventListenerList)
     }

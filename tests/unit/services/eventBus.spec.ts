@@ -1,3 +1,4 @@
+import { PartialDeep } from 'type-fest'
 import { describe, expect } from 'vitest'
 import { mock } from 'vitest-mock-extended'
 
@@ -136,6 +137,34 @@ describe('EventBus', () => {
     const defaultPayload: MessageData = {
         event: defaultEventName1,
         payload: { text: 'test-text' },
+    }
+
+    const makeEventBus = (
+        useApplicationHooks?: boolean,
+        rabbit: PartialDeep<ExportConfig['rabbit']> = {},
+        queueNames: string[] = [queueOptions1.name],
+    ): EventBus => {
+        queueProvider.getConfig.mockReturnValue(getExportConfig({ rabbit }))
+        queueProvider.getMessageBrokerServiceConfig.mockReturnValue({
+            exchangesOptions: [exchangeOptions],
+            queuesOptions: [queueOptions1, queueOptions2].filter(({ name }) => queueNames.includes(name)),
+        })
+        queueProvider.init.mockResolvedValue()
+        queueProvider.subscribe.mockResolvedValue(true)
+        queueProvider.unsubscribe.mockResolvedValue()
+        queueProvider.waitForInFlightMessages.mockResolvedValue(0)
+        queueProvider.close.mockResolvedValue()
+
+        return new EventBus(
+            queueProvider,
+            queueNames.map((name) => new TestEventBusListener([name])),
+            eventMessageHandler,
+            logger,
+            hostname,
+            systemServiceName,
+            undefined,
+            useApplicationHooks,
+        )
     }
 
     describe('subscriber side', () => {
@@ -975,6 +1004,207 @@ describe('EventBus', () => {
                     expect(spiedPublish).toHaveBeenNthCalledWith(2, expectedMsgData1, exchangeOptions.name, queueRoutingKey2, undefined)
                     expect(spiedPublish).toHaveBeenNthCalledWith(3, expectedMsgData, defaultExchangeName, queueRoutingKey3, {})
                 })
+            })
+        })
+    })
+
+    describe('lifecycle', () => {
+        describe('without useApplicationHooks (old diia-app)', () => {
+            it('subscribes during onInit', async () => {
+                // Arrange
+                const eventBus = makeEventBus()
+
+                // Act
+                await eventBus.onInit()
+
+                // Assert
+                expect(queueProvider.subscribe).toHaveBeenCalledExactlyOnceWith(queueOptions1.name, expect.any(Function))
+            })
+
+            it('ignores onApplicationReady and onBeforeApplicationShutdown', async () => {
+                // Arrange
+                const eventBus = makeEventBus()
+
+                await eventBus.onInit()
+
+                // Act
+                await eventBus.onApplicationReady()
+                await eventBus.onBeforeApplicationShutdown()
+
+                // Assert
+                expect(queueProvider.subscribe).toHaveBeenCalledTimes(1)
+                expect(queueProvider.unsubscribe).not.toHaveBeenCalled()
+                expect(queueProvider.waitForInFlightMessages).not.toHaveBeenCalled()
+            })
+
+            it('onDestroy unsubscribes, then waits for in-flight messages for 10000 ms, and does not close', async () => {
+                // Arrange
+                const eventBus = makeEventBus()
+
+                await eventBus.onInit()
+
+                // Act
+                await eventBus.onDestroy()
+
+                // Assert
+                expect(queueProvider.unsubscribe).toHaveBeenCalledExactlyOnceWith(queueOptions1.name)
+                expect(queueProvider.waitForInFlightMessages).toHaveBeenCalledExactlyOnceWith(10_000)
+                expect(queueProvider.close).not.toHaveBeenCalled()
+                expect(vi.mocked(queueProvider.unsubscribe).mock.invocationCallOrder[0]).toBeLessThan(
+                    vi.mocked(queueProvider.waitForInFlightMessages).mock.invocationCallOrder[0],
+                )
+            })
+            it('onDestroy still unsubscribes the other queues and drains when one unsubscribe fails', async () => {
+                // Arrange
+                const eventBus = makeEventBus(false, {}, [queueName1, queueName2])
+                const cancelError = new Error('channel closed')
+
+                await eventBus.onInit()
+                queueProvider.unsubscribe.mockRejectedValueOnce(cancelError)
+
+                // Act
+                const result = eventBus.onDestroy()
+
+                // Assert
+                await expect(result).rejects.toSatisfy((err: AggregateError) => err.errors.includes(cancelError))
+                expect(queueProvider.unsubscribe).toHaveBeenCalledTimes(2)
+                expect(queueProvider.unsubscribe).toHaveBeenCalledWith(queueName2)
+                expect(queueProvider.waitForInFlightMessages).toHaveBeenCalledExactlyOnceWith(10_000)
+                expect(logger.error).toHaveBeenCalledWith(expect.stringContaining(queueName1), { err: cancelError })
+            })
+        })
+
+        describe('with useApplicationHooks', () => {
+            it('onInit initialises the provider without subscribing', async () => {
+                // Arrange
+                const eventBus = makeEventBus(true)
+
+                // Act
+                await eventBus.onInit()
+
+                // Assert
+                expect(queueProvider.init).toHaveBeenCalledOnce()
+                expect(queueProvider.subscribe).not.toHaveBeenCalled()
+            })
+
+            it('onApplicationReady subscribes', async () => {
+                // Arrange
+                const eventBus = makeEventBus(true)
+
+                await eventBus.onInit()
+
+                // Act
+                await eventBus.onApplicationReady()
+
+                // Assert
+                expect(queueProvider.subscribe).toHaveBeenCalledExactlyOnceWith(queueOptions1.name, expect.any(Function))
+            })
+
+            it('subscribes to nothing when consumerEnabled is false', async () => {
+                // Arrange
+                const eventBus = makeEventBus(true, { consumerEnabled: false })
+
+                await eventBus.onInit()
+
+                // Act
+                await eventBus.onApplicationReady()
+
+                // Assert
+                expect(queueProvider.subscribe).not.toHaveBeenCalled()
+            })
+
+            it('onBeforeApplicationShutdown unsubscribes, then waits using rabbit.listenerOptions.drainTimeout', async () => {
+                // Arrange
+                const drainTimeout = 2500
+                const eventBus = makeEventBus(true, { listenerOptions: { drainTimeout } })
+
+                await eventBus.onInit()
+                await eventBus.onApplicationReady()
+
+                // Act
+                await eventBus.onBeforeApplicationShutdown()
+
+                // Assert
+                expect(queueProvider.unsubscribe).toHaveBeenCalledExactlyOnceWith(queueOptions1.name)
+                expect(queueProvider.waitForInFlightMessages).toHaveBeenCalledExactlyOnceWith(drainTimeout)
+                expect(vi.mocked(queueProvider.unsubscribe).mock.invocationCallOrder[0]).toBeLessThan(
+                    vi.mocked(queueProvider.waitForInFlightMessages).mock.invocationCallOrder[0],
+                )
+            })
+
+            it('warns when messages are still in flight after the drain timeout', async () => {
+                // Arrange
+                const eventBus = makeEventBus(true)
+
+                await eventBus.onInit()
+                await eventBus.onApplicationReady()
+                queueProvider.waitForInFlightMessages.mockResolvedValue(3)
+
+                // Act
+                await eventBus.onBeforeApplicationShutdown()
+
+                // Assert
+                expect(logger.warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ inFlight: 3 }))
+            })
+
+            it('onBeforeApplicationShutdown still unsubscribes the other queues and drains when one unsubscribe fails', async () => {
+                // Arrange
+                const eventBus = makeEventBus(true, {}, [queueName1, queueName2])
+                const cancelError = new Error('channel closed')
+
+                await eventBus.onInit()
+                await eventBus.onApplicationReady()
+                queueProvider.unsubscribe.mockRejectedValueOnce(cancelError)
+
+                // Act
+                const result = eventBus.onBeforeApplicationShutdown()
+
+                // Assert
+                await expect(result).rejects.toSatisfy((err: AggregateError) => err.errors.includes(cancelError))
+                expect(queueProvider.unsubscribe).toHaveBeenCalledTimes(2)
+                expect(queueProvider.unsubscribe).toHaveBeenCalledWith(queueName2)
+                expect(queueProvider.waitForInFlightMessages).toHaveBeenCalledOnce()
+                expect(logger.error).toHaveBeenCalledWith(expect.stringContaining(queueName1), { err: cancelError })
+            })
+
+            it('onBeforeApplicationShutdown resolves when consumers never started', async () => {
+                // Arrange
+                const eventBus = makeEventBus(true)
+
+                await eventBus.onInit()
+
+                // Act
+                const result = eventBus.onBeforeApplicationShutdown()
+
+                // Assert
+                await expect(result).resolves.toBeUndefined()
+            })
+
+            it('onBeforeApplicationShutdown resolves without initialisation', async () => {
+                // Arrange
+                const eventBus = makeEventBus(true)
+
+                // Act
+                const result = eventBus.onBeforeApplicationShutdown()
+
+                // Assert
+                await expect(result).resolves.toBeUndefined()
+                expect(queueProvider.unsubscribe).not.toHaveBeenCalled()
+            })
+
+            it('onDestroy closes the provider and does not unsubscribe', async () => {
+                // Arrange
+                const eventBus = makeEventBus(true)
+
+                await eventBus.onInit()
+                await eventBus.onApplicationReady()
+
+                // Act
+                await eventBus.onDestroy()
+
+                // Assert
+                expect(queueProvider.close).toHaveBeenCalledOnce()
+                expect(queueProvider.unsubscribe).not.toHaveBeenCalled()
             })
         })
     })

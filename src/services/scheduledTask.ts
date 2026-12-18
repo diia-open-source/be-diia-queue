@@ -33,8 +33,9 @@ export class ScheduledTask extends Communicator implements ScheduledTasksQueue, 
         logger: Logger,
         hostName: string,
         private readonly queueName: QueueName | undefined = undefined,
+        useApplicationHooks = false,
     ) {
-        super(logger, queueProvider, hostName, systemServiceName)
+        super(logger, queueProvider, hostName, systemServiceName, useApplicationHooks)
 
         this.eventCommunicator = new EventCommunicator(logger, queueProvider, eventMessageHandler, scheduledTaskList)
     }

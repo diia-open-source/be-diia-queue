@@ -307,6 +307,100 @@ describe('RabbitMQProvider', () => {
         })
     })
 
+    const makeProvider = (): RabbitMQProvider =>
+        new RabbitMQProvider(
+            systemServiceName,
+            rabbitMQConfig,
+            defaultServiceConfig,
+            defaultTopicConfig,
+            defaultPortalEvents,
+            logger,
+            metricsService,
+            asyncLocalStorage,
+            queueConfig,
+        )
+
+    describe('method: `close`', () => {
+        it('closes the listener, asserter and publisher connections', async () => {
+            // Arrange
+            const provider = makeProvider()
+            const amqpConnection = mock<AmqpConnection>()
+
+            amqpConnection.createChannel.mockResolvedValue(mock<Channel>())
+            amqpConnection.connect.mockResolvedValue()
+            amqpConnection.getStatus.mockReturnValue(ConnectionStatus.Connected)
+            vi.spyOn(provider, 'makeAMQPConnection').mockResolvedValue(amqpConnection)
+            await provider.init({ queuesOptions: [{ name: 'test-queue', bindTo: [] }], exchangesOptions: [] })
+
+            // Act
+            await provider.close()
+
+            // Assert
+            expect(amqpConnection.closeConnection).toHaveBeenCalledTimes(3)
+        })
+
+        it('resolves without closing a connection whose connect never resolves', async () => {
+            // Arrange
+            const provider = makeProvider()
+            const amqpConnection = mock<AmqpConnection>()
+
+            amqpConnection.connect.mockReturnValue(new Promise(() => {}))
+            amqpConnection.getStatus.mockReturnValue(ConnectionStatus.Connecting)
+            vi.spyOn(provider, 'makeAMQPConnection').mockResolvedValue(amqpConnection)
+            void provider.init({ queuesOptions: [{ name: 'test-queue', bindTo: [] }], exchangesOptions: [] })
+            await vi.waitFor(() => expect(amqpConnection.connect).toHaveBeenCalled())
+
+            // Act
+            const result = provider.close()
+
+            // Assert
+            await expect(result).resolves.toBeUndefined()
+            expect(amqpConnection.closeConnection).not.toHaveBeenCalled()
+        })
+
+        it('skips a connection whose status is not connected', async () => {
+            // Arrange
+            const provider = makeProvider()
+            const amqpConnection = mock<AmqpConnection>()
+
+            amqpConnection.createChannel.mockResolvedValue(mock<Channel>())
+            amqpConnection.connect.mockResolvedValue()
+            amqpConnection.getStatus.mockReturnValue(ConnectionStatus.Closed)
+            vi.spyOn(provider, 'makeAMQPConnection').mockResolvedValue(amqpConnection)
+            await provider.init({ queuesOptions: [{ name: 'test-queue', bindTo: [] }], exchangesOptions: [] })
+
+            // Act
+            await provider.close()
+
+            // Assert
+            expect(amqpConnection.closeConnection).not.toHaveBeenCalled()
+        })
+
+        it('resolves when no connection was ever created', async () => {
+            // Arrange
+            const provider = makeProvider()
+
+            // Act
+            const result = provider.close()
+
+            // Assert
+            await expect(result).resolves.toBeUndefined()
+        })
+    })
+
+    describe('method: `waitForInFlightMessages`', () => {
+        it('resolves 0 when the listener was never created', async () => {
+            // Arrange
+            const provider = makeProvider()
+
+            // Act
+            const result = await provider.waitForInFlightMessages(50)
+
+            // Assert
+            expect(result).toBe(0)
+        })
+    })
+
     describe('method: `getStatus`', () => {
         const rabbitMQProvider = new RabbitMQProvider(
             systemServiceName,
